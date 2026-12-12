@@ -1,6 +1,6 @@
 id=fgetpriority
-name=fgetpriority
-version=v0.0.4
-versionCode=4
+name=fgetpriority (Maple repair)
+version=v0.0.4-maple-repair.2
+versionCode=5
 author=xx, frknkrc44
-description=A kernel module to hide some syscall results.
+description=Original UID filtering enabled. Transactional patching and controlled load/unload repair.

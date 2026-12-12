@@ -36,8 +36,10 @@
 #include <linux/kernel.h>
 #include <linux/kprobes.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/ptrace.h>
 #include <linux/resource.h>
+#include <linux/rcupdate.h>
 #include <linux/string.h>
 #include <linux/thread_info.h>
 #include <linux/stop_machine.h>

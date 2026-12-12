@@ -12,9 +12,17 @@ on:
   pull_request:
 
 jobs:
+  test:
+    name: Host fault-injection tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - run: sh tests/run.sh
+
   build:
     name: 'Build module by using DDK'
     runs-on: ubuntu-latest
+    needs: test
     strategy:
       fail-fast: false
       matrix:

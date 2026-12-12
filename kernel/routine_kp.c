@@ -11,7 +11,9 @@
 // heapified kprobe registration, original from https://github.com/tiann/KernelSU/commit/4593ae81c
 static struct kprobe *init_kprobe(const char *name, kprobe_pre_handler_t handler)
 {
-	struct kprobe *kp = kzalloc(sizeof(struct kprobe), GFP_KERNEL | __GFP_NOFAIL);
+	struct kprobe *kp = kzalloc(sizeof(struct kprobe), GFP_KERNEL);
+	if (!kp)
+		return nullptr;
 	kp->symbol_name = name;
 	kp->pre_handler = handler;
 
@@ -44,7 +46,7 @@ static int kp_find_user_pre(struct kprobe *p, struct pt_regs *regs)
 {
 	kuid_t *p_uid = (kuid_t *)&PT_REGS_PARM1(regs);
 
-	if (getpriority_should_swap(*(int *)p_uid))
+	if (getpriority_should_swap((int)p_uid->val))
 		*(int *)p_uid = HIDDEN_PRIORITY_UID;
 
 	return 0;
@@ -52,6 +54,10 @@ static int kp_find_user_pre(struct kprobe *p, struct pt_regs *regs)
 
 static __init int getpriority_kp_init(void)
 {
+	register_kprobe_fn = (uintptr_t)kallsyms_lookup_name("register_kprobe");
+	unregister_kprobe_fn = (uintptr_t)kallsyms_lookup_name("unregister_kprobe");
+	if (!register_kprobe_fn || !unregister_kprobe_fn)
+		return -ENOENT;
 	kp_find_user = init_kprobe("find_user", (kprobe_pre_handler_t)kp_find_user_pre);
 	if (!kp_find_user)
 		return -EAGAIN;

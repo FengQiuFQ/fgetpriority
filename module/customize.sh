@@ -3,8 +3,7 @@ SKIPUNZIP=0
 
 # This file is adapted from the uidfake project
 
-export MODULE_HOT_INSTALL_REQUEST="true"
-export MODULE_HOT_RUN_SCRIPT="service.sh"
+export MODULE_HOT_INSTALL_REQUEST="false"
 
 ui_print "- Installing the LKM driver"
 

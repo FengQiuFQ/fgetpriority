@@ -37,7 +37,7 @@ KEEP_SYMBOL_NO_TAIL struct user_struct *gphook_find_user(kuid_t uid)
 	// we can actually return early if we want to
 	// but, this makes sure everything does the same work.
 	struct user_struct *ret = gphook_find_user(uid);
-	if (getpriority_should_swap(*(int *)&uid)) {
+	if (getpriority_should_swap((int)uid.val)) {
 		gp_free_uid(ret);
 		return nullptr;
 	}
@@ -59,12 +59,8 @@ KEEP_SYMBOL_NO_TAIL struct user_struct *gphook_find_user(kuid_t uid)
 })
 #endif
 
-#define self_patch_hook(hook_fn, tgt) ({					\
-	uintptr_t hook_p = kernel_function_lookup(hook_fn);			\
-	int ret = arm64_b_or_bl_patch(hook_p, get_ksym_size(hook_p, estimate_sz), hook_p, tgt);	\
-	pr_info("patch_hook: %s ret: %d \n", #hook_fn, ret);			\
-	ret;									\
-})
+static struct arm64_branch_patch_plan trampoline_patches;
+static struct arm64_branch_patch_plan syscall_patches;
 
 #if LINUX_VERSION_CODE >= KERNEL_VERSION(4, 17, 0)
 #define syscall_lookup(name) kallsyms_lookup_name("__arm64_" name)
@@ -78,7 +74,11 @@ static __init int getpriority_hook_init(void)
 	if (!symbol_addr)
 		return -ENOENT;
 
-	int ret = self_patch_hook(gphook_find_user, symbol_addr);
+	uintptr_t hook_p = kernel_function_lookup(gphook_find_user);
+	if (!hook_p)
+		return -ENOENT;
+	int ret = arm64_branch_patch_prepare(&trampoline_patches, hook_p,
+		get_ksym_size(hook_p, estimate_sz), hook_p, symbol_addr, BRANCH_TYPE_B_OR_BL);
 	if (ret)
 		return ret;
 
@@ -91,7 +91,9 @@ static __init int getpriority_hook_init(void)
 	if (!gphook_find_user_p)
 		return -ENOENT;
 
-	ret = arm64_b_or_bl_patch(gphook_find_user_p, get_ksym_size(gphook_find_user_p, estimate_sz), kernel_function_lookup(gp_free_uid), (uintptr_t)symbol_addr2);
+	ret = arm64_branch_patch_prepare(&trampoline_patches, gphook_find_user_p,
+		get_ksym_size(gphook_find_user_p, estimate_sz), kernel_function_lookup(gp_free_uid),
+		symbol_addr2, BRANCH_TYPE_B_OR_BL);
 	if (ret)
 		return ret;
 #endif
@@ -101,7 +103,8 @@ static __init int getpriority_hook_init(void)
 	if (!callsite)
 		return -ENOENT;
 
-	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), symbol_addr, (uintptr_t)&gphook_find_user);
+	ret = arm64_branch_patch_prepare(&syscall_patches, callsite,
+		get_ksym_size(callsite, estimate_sz), symbol_addr, hook_p, BRANCH_TYPE_B_OR_BL);
 	if (ret)
 		return ret;
 
@@ -109,7 +112,8 @@ static __init int getpriority_hook_init(void)
 	if (!callsite)
 		return -ENOENT;
 
-	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), symbol_addr, (uintptr_t)&gphook_find_user);
+	ret = arm64_branch_patch_prepare(&syscall_patches, callsite,
+		get_ksym_size(callsite, estimate_sz), symbol_addr, hook_p, BRANCH_TYPE_B_OR_BL);
 	if (ret)
 		return ret;
 
@@ -117,7 +121,8 @@ static __init int getpriority_hook_init(void)
 	if (!callsite)
 		return -ENOENT;
 
-	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), symbol_addr, (uintptr_t)&gphook_find_user);
+	ret = arm64_branch_patch_prepare(&syscall_patches, callsite,
+		get_ksym_size(callsite, estimate_sz), symbol_addr, hook_p, BRANCH_TYPE_B_OR_BL);
 	if (ret)
 		return ret;
 
@@ -125,56 +130,35 @@ static __init int getpriority_hook_init(void)
 	if (!callsite)
 		return -ENOENT;
 
-	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), symbol_addr, (uintptr_t)&gphook_find_user);
+	ret = arm64_branch_patch_prepare(&syscall_patches, callsite,
+		get_ksym_size(callsite, estimate_sz), symbol_addr, hook_p, BRANCH_TYPE_B_OR_BL);
 	if (ret)
 		return ret;
 
+	ret = arm64_branch_patch_commit(&trampoline_patches);
+	if (ret)
+		return ret;
+	ret = arm64_branch_patch_commit(&syscall_patches);
+	if (ret && !syscall_patches.pending_restore) {
+		synchronize_rcu();
+		int cleanup = arm64_branch_patch_restore(&trampoline_patches);
+		if (cleanup)
+			pr_err("trampoline cleanup failed: %d\n", cleanup);
+	}
+	if (ret)
+		return ret;
 	pr_info("%s: ok! \n", __func__);
 	return ret;
 }
 
 static int getpriority_hook_exit(void)
 {
-	uintptr_t symbol_addr = kallsyms_lookup_name("find_user");
-	if (!symbol_addr)
-		return -ENOENT;
-
-	uintptr_t hook_addr = (uintptr_t)&gphook_find_user;
-	if (!hook_addr)
-		return -ENOENT;
-
-	// restore callsites
-	uintptr_t callsite = syscall_lookup("sys_getpriority");
-	if (!callsite)
-		return -ENOENT;
-
-	int ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), hook_addr, symbol_addr);
+	int ret = arm64_branch_patch_restore(&syscall_patches);
 	if (ret)
 		return ret;
-
-	callsite = syscall_lookup("sys_setpriority");
-	if (!callsite)
-		return -ENOENT;
-
-	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), hook_addr, symbol_addr);
+	synchronize_rcu();
+	ret = arm64_branch_patch_restore(&trampoline_patches);
 	if (ret)
-		return ret;
-
-	callsite = syscall_lookup("sys_ioprio_set");
-	if (!callsite)
-		return -ENOENT;
-
-	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), hook_addr, symbol_addr);
-	if (ret)
-		return ret;
-
-	callsite = syscall_lookup("sys_ioprio_get");
-	if (!callsite)
-		return -ENOENT;
-
-	ret = arm64_b_or_bl_patch(callsite, get_ksym_size(callsite, estimate_sz), hook_addr, symbol_addr);
-	if (ret)
-		return ret;
-
+		pr_err("trampoline cleanup failed after detaching callers: %d\n", ret);
 	return 0;
 }

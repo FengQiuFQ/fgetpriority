@@ -11,9 +11,13 @@
 #pragma once
 
 #define MIN_APP_PROCESS_UID      10000
-#define MIN_ISOLATED_PROCESS_UID 90000
+#define MAX_APP_PROCESS_UID      19999
+#define MAX_SYSTEM_APP_IDS       1024
 
 static const int AID_USER_OFFSET = 100000;
+static unsigned int system_app_ids[MAX_SYSTEM_APP_IDS];
+static unsigned int system_app_count;
+static DECLARE_BITMAP(system_app_map, MAX_APP_PROCESS_UID - MIN_APP_PROCESS_UID + 1);
 
 /* (uid_t)-1 is unmappable; unlike an isolated UID, it cannot own tasks. */
 #define HIDDEN_PRIORITY_UID (-1)
@@ -24,64 +28,34 @@ static const int AID_USER_OFFSET = 100000;
 #define is_seccomp_enabled() (!!current->seccomp.mode)
 #endif
 
-#ifdef MODULE
-static uintptr_t init_ns_ksym_p __read_mostly = 0x0;
-static __always_inline struct user_namespace *init_ns_p(void)
+static int priority_policy_init(void)
 {
-	return (struct user_namespace *)init_ns_ksym_p;
-}
-static int resolve_init_user_ns(void)
-{ 
-	init_ns_ksym_p = (uintptr_t)kallsyms_lookup_name("init_user_ns");
-	if (!init_ns_ksym_p)
-		return -ENOENT;
+	if (!system_app_count || system_app_count > MAX_SYSTEM_APP_IDS)
+		return -EINVAL;
+	for (unsigned int i = 0; i < system_app_count; ++i)
+		if (system_app_ids[i] < MIN_APP_PROCESS_UID || system_app_ids[i] > MAX_APP_PROCESS_UID)
+			return -EINVAL;
+	bitmap_zero(system_app_map, MAX_APP_PROCESS_UID - MIN_APP_PROCESS_UID + 1);
+	for (unsigned int i = 0; i < system_app_count; ++i)
+		__set_bit(system_app_ids[i] - MIN_APP_PROCESS_UID, system_app_map);
 	return 0;
 }
-#else
-#define init_ns_p() ({ &init_user_ns; })
-static int resolve_init_user_ns(void) { return 0; }
-#endif
 
-static __always_inline bool getpriority_should_swap(int who)
+static __always_inline bool getpriority_should_swap(kuid_t who)
 {
 	if (unlikely(!is_seccomp_enabled()))
 		return false;
 
-	// only filter appuid calls
-	int cuid = current_uid().val;
-	if (unlikely(cuid < MIN_APP_PROCESS_UID || who < MIN_APP_PROCESS_UID))
+	kuid_t caller = current_uid();
+	if (unlikely(!uid_valid(caller) || !uid_valid(who)) || uid_eq(caller, who))
 		return false;
 
-	if (unlikely(cuid >= AID_USER_OFFSET))
-		cuid %= AID_USER_OFFSET;
-
-	// convert all isolated processes to appuids
-	if (unlikely(cuid >= MIN_ISOLATED_PROCESS_UID))
-	{
-		struct user_namespace *ns = current_cred()->user_ns;
-		if (ns && ns != init_ns_p())
-		{
-			kuid_t host_kuid = make_kuid(ns, 0);
-			if (uid_valid(host_kuid))
-				cuid = from_kuid(init_ns_p(), host_kuid);
-		}
-	}
-
-	if (unlikely(who >= MIN_ISOLATED_PROCESS_UID))
-	{
-		struct user_namespace *ns = current_cred()->user_ns;
-		if (ns && ns != init_ns_p())
-		{
-			kuid_t host_kuid = make_kuid(ns, 0);
-			if (uid_valid(host_kuid))
-				who = from_kuid(init_ns_p(), host_kuid);
-		}
-	}
-
-	if (unlikely(who >= AID_USER_OFFSET))
-	    who %= AID_USER_OFFSET;
-
-	if (likely(cuid == who))
+	unsigned int caller_appid = caller.val % AID_USER_OFFSET;
+	unsigned int target_appid = who.val % AID_USER_OFFSET;
+	if (caller_appid < MIN_APP_PROCESS_UID || target_appid < MIN_APP_PROCESS_UID)
+		return false;
+	if (target_appid <= MAX_APP_PROCESS_UID &&
+	    test_bit(target_appid - MIN_APP_PROCESS_UID, system_app_map))
 		return false;
 
 	return true;

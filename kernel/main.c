@@ -180,8 +180,6 @@ found_candidate:;
 	return 0;
 }
 
-static int resolve_init_user_ns(void);
-
 static int bootstrap_module(void)
 {
 	/**
@@ -224,33 +222,26 @@ resolve:
 
 	smp_mb();
 
-	int r = resolve_init_user_ns();
-	if (r)
-		return r;
-
 	return 0;
 }
-
-static struct kobject *mod_kobj_parent_backup = nullptr;
 
 #endif // MODULE
 
 // override kprobe reg and unreg
+static uintptr_t register_kprobe_fn;
+static uintptr_t unregister_kprobe_fn;
+
 static __nocfi int __register_kprobe(struct kprobe *p)
 {
-	typeof(__register_kprobe) *fn = kallsyms_lookup_name("register_kprobe");
-	if (!fn)
+	if (!register_kprobe_fn || !unregister_kprobe_fn)
 		return -ENOENT;
-	return fn(p);
+	return ((typeof(__register_kprobe) *)register_kprobe_fn)(p);
 }
 #define register_kprobe __register_kprobe
 
 static __nocfi void __unregister_kprobe(struct kprobe *p)
 {
-	typeof(__unregister_kprobe) *fn = kallsyms_lookup_name("unregister_kprobe");
-	if (!fn)
-		return;
-	fn(p);
+	((typeof(__unregister_kprobe) *)unregister_kprobe_fn)(p);
 }
 #define unregister_kprobe __unregister_kprobe
 
@@ -292,9 +283,69 @@ __weak long copy_from_kernel_nofault(void *dst, const void *src, size_t size)
 #include "routine_kp.c"
 #include "routine_raw.c"
 
+module_param_array(system_app_ids, uint, &system_app_count, 0400);
+MODULE_PARM_DESC(system_app_ids, "System-package appIds from PackageManager, kept on native priority semantics");
+module_param(system_app_count, uint, 0400);
+
+static int active_backend;
+module_param(active_backend, int, 0400);
+MODULE_PARM_DESC(active_backend, "0: inactive, 1: raw, 2: kprobe, 3: retained incomplete raw cleanup");
+
+static int last_error;
+module_param(last_error, int, 0400);
+static bool hook_pinned;
+static bool hook_ready;
+static DEFINE_MUTEX(backend_lock);
+
+static int deactivate_filter(void)
+{
+	mutex_lock(&backend_lock);
+	int ret = 0;
+	if (active_backend == 1 || active_backend == 3)
+		ret = getpriority_hook_exit();
+	else if (active_backend == 2)
+		ret = getpriority_kp_exit();
+	if (ret) {
+		last_error = ret;
+		mutex_unlock(&backend_lock);
+		return ret;
+	}
+	active_backend = 0;
+	bool release = hook_pinned;
+	hook_pinned = false;
+	mutex_unlock(&backend_lock);
+#ifdef MODULE
+	if (release)
+		module_put(THIS_MODULE);
+#endif
+	return 0;
+}
+
+static int disable_filter_set(const char *value, const struct kernel_param *kp)
+{
+	bool disable;
+	int ret = kstrtobool(value, &disable);
+	if (ret || !disable)
+		return ret ? ret : -EINVAL;
+	if (!hook_ready)
+		return -EAGAIN;
+	return deactivate_filter();
+}
+
+static const struct kernel_param_ops disable_filter_ops = {
+	.set = disable_filter_set,
+};
+module_param_cb(disable_filter, &disable_filter_ops, nullptr, 0200);
+
 static int __init fgetpriority_init(void)
 {
 	pr_info("init: Hello World!\n");
+	int policy = priority_policy_init();
+	if (policy) {
+		pr_err("init: valid system_app_ids are required: %d\n", policy);
+		return policy;
+	}
+	pr_info("init: filtering third-party UIDs; %u system appIds retain native semantics\n", system_app_count);
 
 #ifdef MODULE
 	int err = bootstrap_module();
@@ -303,47 +354,43 @@ static int __init fgetpriority_init(void)
 #endif
 	int ret = getpriority_hook_init();
 	pr_info("init: ret: %d\n", ret);
-	if (!ret)
+	if (!ret) {
+		active_backend = 1;
 		goto done;
+	}
+	last_error = ret;
+	if (syscall_patches.pending_restore) {
+		active_backend = 3;
+		pr_crit("raw cleanup incomplete; retaining module until disable_filter succeeds\n");
+		goto done;
+	}
 
 	pr_info("init: raw branch patching fail! falling back to kprobes!\n");
 	ret = getpriority_kp_init();
-	if (!ret)
+	if (!ret) {
+		active_backend = 2;
 		goto done;
+	}
 
 	pr_info("init: kp fallback failed! ret: %d\n", ret);
 	return ret;
 
 done:;
 #ifdef MODULE
-	mod_kobj_parent_backup = THIS_MODULE->mkobj.kobj.parent;
-	kobject_del(&THIS_MODULE->mkobj.kobj);
+	__module_get(THIS_MODULE);
+	hook_pinned = true;
 #endif
-	pr_info("init: ok!\n");
-	return ret;
+	hook_ready = true;
+	pr_info("init: backend %d; disable_filter must succeed before unload\n", active_backend);
+	return 0;
 }
 
 static void __exit fgetpriority_exit(void)
 {
-#ifdef MODULE
-	int ret = kobject_add(&THIS_MODULE->mkobj.kobj, mod_kobj_parent_backup, "%s", THIS_MODULE->name);
-	pr_info("kobject_add ret: %d\n", ret);
+	int ret = deactivate_filter();
 	if (ret)
-		panic("kobj add failed!\n");
-
-	int r = getpriority_hook_exit();
-	if (r)
-		pr_info("%s: ret: %d \n", __func__, r);
-
-	getpriority_kp_exit();
-	pr_info("exit: ignore rmmod dmesg splat. #notabug\n");
+		pr_crit("exit: forced unload with incomplete cleanup: %d\n", ret);
 	pr_info("exit: Goodbye!\n");
-	return;
-
-#else /* ! MODULE */
-	__builtin_trap();
-	__builtin_unreachable();
-#endif /* ! MODULE */
 }
 
 module_init(fgetpriority_init);
